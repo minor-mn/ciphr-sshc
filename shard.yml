@@ -1,0 +1,27 @@
+name: ciphr-sshc
+version: 0.1.0
+
+description: |
+  SSH client library in pure Crystal.
+
+authors:
+  - Dr.Nitrovic
+
+targets:
+  ciphr-sshc:
+    main: src/sshc.cr
+
+dependencies:
+  ciphr-ssh:
+    github: minor-mn/ciphr-ssh
+    version: ">= 0.1.1"
+
+# The specs connect to a server.
+development_dependencies:
+  ciphr-sshd:
+    github: minor-mn/ciphr-sshd
+    version: ">= 0.1.1"
+
+crystal: ">= 1.10.0"
+
+license: MIT
