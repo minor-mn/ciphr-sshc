@@ -1,6 +1,9 @@
 require "option_parser"
 require "./ciphr-sshc"
+require "./ciphr-sshc/config"
+require "./ciphr-sshc/menu"
 require "./ciphr-sshc/shared_register"
+require "./ciphr-sshc/transfer"
 
 lib LibCiphrTerminal
   struct WindowSize
@@ -43,7 +46,45 @@ rescue File::Error
   nil
 end
 
-port = 22
+# Lets the user choose a host of the configuration. Returns its name.
+def choose_host(config : Ciphr::SSHC::Config) : String
+  hosts = config.hosts
+  if hosts.empty? || !STDIN.tty? || !STDERR.tty?
+    fail("no host, see --help")
+  end
+
+  width = hosts.max_of(&.name.size)
+  lines = hosts.map do |host|
+    user = host.user.try { |name| "#{name}@" }
+    port = host.port.try { |number| ":#{number}" }
+    "#{host.name.ljust(width)}  #{user}#{host.hostname}#{port}"
+  end
+  columns, rows = window_size
+  menu = Ciphr::SSHC::Menu.new(lines, STDIN, STDERR, columns.to_i, rows.to_i)
+  index = STDIN.raw { menu.choose }
+  index ? hosts[index].name : exit(FAILURE)
+end
+
+# Returns the host and the paths of the command *name*, `put` or `get`.
+def parse_transfer(name : String, arguments : Array(String)) : {String, Array(String), String}
+  if name == "put"
+    fail("expected put FILE... HOST:[PATH]") if arguments.size < 2
+    host, target = Ciphr::SSHC::Transfer.split(arguments.last) || fail("expected HOST:[PATH] instead of #{arguments.last}")
+    {host, arguments[0...-1], target}
+  else
+    fail("expected get HOST:PATH... [TARGET]") if arguments.empty?
+    target = arguments.size > 1 ? arguments.last : "."
+    sources = (arguments.size > 1 ? arguments[0...-1] : arguments).map do |argument|
+      source = Ciphr::SSHC::Transfer.split(argument)
+      fail("expected HOST:PATH instead of #{argument}") if source.nil? || source[1].empty?
+      source
+    end
+    fail("only one host is possible") if sources.map(&.[0]).uniq!.size > 1
+    {sources.first[0], sources.map(&.[1]), target}
+  end
+end
+
+port_option = nil
 user = nil
 key_files = [] of String
 known_hosts_file = Ciphr::SSH::KnownHosts.default_path.to_s
@@ -52,8 +93,8 @@ arguments = [] of String
 
 begin
   OptionParser.parse do |parser|
-    parser.banner = "Usage: ciphr-sshc [options] [user@]host [command]"
-    parser.on("-p PORT", "--port PORT", "Default: #{port}") { |value| port = value.to_i? || fail("invalid port: #{value}") }
+    parser.banner = "Usage: ciphr-sshc [options] [[user@]host [command]]\n       ciphr-sshc [options] put FILE... [user@]host:[path]\n       ciphr-sshc [options] get [user@]host:path... [target]\n\nHosts and their options can be in ~/.config/ssh/config.yml. Without a host, choose\none of them.\n"
+    parser.on("-p PORT", "--port PORT", "Default: 22") { |value| port_option = value.to_i? || fail("invalid port: #{value}") }
     parser.on("-l USER", "--login USER", "Default: the name of the local user") { |value| user = value }
     parser.on("-i FILE", "--identity FILE", "An Ed25519 private key, default: ~/.ssh/id_ed25519") { |value| key_files << value }
     parser.on("--known-hosts FILE", "Default: ~/.ssh/known_hosts") { |value| known_hosts_file = value }
@@ -67,10 +108,27 @@ rescue ex : OptionParser::Exception
   fail(ex.message)
 end
 
-destination = arguments.shift? || fail("no host, see --help")
-name, at, host = destination.rpartition('@')
-user = name unless at.empty?
-user ||= ENV["USER"]? || fail("no user name")
+begin
+  config = Ciphr::SSHC::Config.load
+  if arguments.first?.in?("put", "get")
+    transfer_command = arguments.shift
+    destination, sources, target = parse_transfer(transfer_command, arguments)
+  else
+    destination = arguments.shift? || choose_host(config)
+  end
+  name, at, host_name = destination.rpartition('@')
+  user = name unless at.empty?
+  options = config.find(host_name)
+rescue ex : Ciphr::SSHC::Config::Error
+  fail(ex.message)
+end
+unless options.ignored.empty?
+  STDERR.puts "ciphr-sshc: ignored options of #{options.name}: #{options.ignored.join(", ")}"
+end
+host = options.hostname
+port = port_option || options.port || 22
+user ||= options.user || ENV["USER"]? || fail("no user name")
+key_files = options.identity_files if key_files.empty?
 command = arguments.empty? ? nil : arguments.join(' ')
 
 begin
@@ -98,6 +156,17 @@ begin
     in .revoked?
       fail("the host key is revoked: #{key.type} #{key.fingerprint}")
     end
+  end
+
+  if (interval = options.server_alive_interval) && interval > 0
+    client.keep_alive(interval.seconds, options.server_alive_count || 3)
+  end
+
+  if transfer_command && sources && target
+    transfer = Ciphr::SSHC::Transfer.new(client.sftp, STDERR, STDERR.tty?)
+    transfer_command == "put" ? transfer.put(sources, target) : transfer.get(sources, target)
+    client.close
+    exit transfer.failures == 0 ? 0 : 1
   end
 
   STDOUT.sync = true

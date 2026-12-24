@@ -2,6 +2,7 @@ require "ciphr-ssh/user_key"
 require "socket"
 require "./client_transport"
 require "./session"
+require "./sftp"
 
 module Ciphr::SSHC
   # A connection to an SSH server.
@@ -22,10 +23,16 @@ module Ciphr::SSHC
     private alias Reader = SSH::Reader
     private alias Writer = SSH::Writer
 
+    private REQUEST_SUCCESS = 81_u8
+
     @sessions = {} of UInt32 => Session
     @mutex = Mutex.new
     @next_id = 0_u32
     @ended = false
+    @last_received : Time = Time.utc
+
+    # Why the connection was closed, if this side did it
+    @failure : String?
 
     # Connects and logs in as *user* with the first of the *keys* that the server
     # accepts.
@@ -79,6 +86,17 @@ module Ciphr::SSHC
     #
     # Raises `RequestRefused` or `ConnectionError`.
     def start(command : String?, terminal : Terminal? = nil, env : Hash(String, String) = {} of String => String) : Session
+      command ? start("exec", command, terminal, env) : start("shell", nil, terminal, env)
+    end
+
+    # Starts a transfer of files.
+    #
+    # Raises `RequestRefused` or `ConnectionError`.
+    def sftp : SFTP
+      SFTP.new(start("subsystem", "sftp", nil, {} of String => String))
+    end
+
+    private def start(type : String, argument : String?, terminal : Terminal?, env : Hash(String, String)) : Session
       session = open_session
       begin
         if terminal
@@ -100,8 +118,8 @@ module Ciphr::SSHC
           end
         end
 
-        accepted = session.request(command ? "exec" : "shell") { |w| w.string(command) if command }
-        raise RequestRefused.new("the server refused to run #{command ? "the command" : "a shell"}") unless accepted
+        accepted = session.request(type) { |w| w.string(argument) if argument }
+        raise RequestRefused.new("the server refused the request #{type}") unless accepted
         session
       rescue ex
         session.close
@@ -109,6 +127,48 @@ module Ciphr::SSHC
       end
     rescue ex : IO::Error
       raise ConnectionError.new(ex.message, cause: ex)
+    end
+
+    # Asks the server for a sign of life whenever nothing was received for
+    # *interval*. After *count* questions without any answer, closes the
+    # connection at the next one. It never does if *count* is 0.
+    #
+    # This also keeps routers from forgetting an idle connection.
+    def keep_alive(interval : Time::Span, count : Int = 3) : Nil
+      raise ArgumentError.new("interval must be positive") unless interval.positive?
+      spawn do
+        unanswered = 0
+        waiting_since = @last_received
+        loop do
+          # The clock may have been changed.
+          sleep (waiting_since + interval - Time.utc).clamp(Time::Span.zero, interval)
+          break if @ended
+          if @last_received > waiting_since
+            unanswered = 0
+            waiting_since = @last_received
+            next
+          end
+          next if Time.utc < waiting_since + interval
+
+          unanswered += 1
+          if count > 0 && unanswered > count
+            @failure = "the server does not respond"
+            @transport.close
+            break
+          end
+          waiting_since = Time.utc
+          # Sending may block if the server does not read.
+          spawn { ask_for_life }
+        end
+      end
+    end
+
+    private def ask_for_life : Nil
+      @transport.send(Writer.build(Message::GLOBAL_REQUEST) do |w|
+        w.string("keepalive@openssh.com")
+        w.bool(true)
+      end)
+    rescue IO::Error | SSH::Disconnected
     end
 
     # Closes the connection and all sessions.
@@ -176,7 +236,11 @@ module Ciphr::SSHC
     end
 
     private def read_messages : Nil
-      loop { dispatch(@transport.read) }
+      loop do
+        message = @transport.read
+        @last_received = Time.utc
+        dispatch(message)
+      end
     rescue ex : SSH::ProtocolError
       disconnect(ex)
     rescue SSH::Disconnected | IO::Error
@@ -186,7 +250,7 @@ module Ciphr::SSHC
         @ended = true
         @sessions.values
       end
-      sessions.each(&.receive_close)
+      sessions.each(&.lose_connection(@failure))
     end
 
     private def disconnect(error : SSH::ProtocolError) : Nil
@@ -202,6 +266,8 @@ module Ciphr::SSHC
       when Message::GLOBAL_REQUEST
         reader.string
         @transport.reply(Bytes[Message::REQUEST_FAILURE]) if reader.bool
+      when REQUEST_SUCCESS, Message::REQUEST_FAILURE
+        # The answer to `#keep_alive`
       when Message::CHANNEL_OPEN
         reader.string
         id = reader.uint32

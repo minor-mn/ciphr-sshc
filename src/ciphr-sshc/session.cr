@@ -28,6 +28,11 @@ module Ciphr::SSHC
     @refusal : String?
     @closing = false
 
+    # Why this side closed the connection, if it did
+    #
+    # :nodoc:
+    getter failure : String?
+
     # Sends the end of the file to the command. It can still be read from.
     def close_input : Nil
       return if @monitor.synchronize { @finished }
@@ -44,7 +49,7 @@ module Ciphr::SSHC
         until @close_received
           @monitor.wait
         end
-        @exit_status || (@exit_signal ? 255 : raise ConnectionError.new("the session ended without an exit status"))
+        @exit_status || (@exit_signal ? 255 : raise ConnectionError.new(@failure || "the session ended without an exit status"))
       end
     end
 
@@ -127,7 +132,7 @@ module Ciphr::SSHC
           @monitor.wait
         end
         answer = @answer
-        raise ConnectionError.new("the session ended") if answer.nil?
+        raise ConnectionError.new(@failure || "the session ended") if answer.nil?
         answer
       end
     end
@@ -162,6 +167,13 @@ module Ciphr::SSHC
     # :nodoc:
     def receive_failure(@refusal : String) : Nil
       receive_answer(false)
+      receive_close
+    end
+
+    # Called when the connection ends.
+    #
+    # :nodoc:
+    def lose_connection(@failure : String?) : Nil
       receive_close
     end
 

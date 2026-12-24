@@ -17,6 +17,36 @@ bin/ciphr-sshc -p 2222 -i ~/.ssh/id_ed25519 me@example.com uname -a  # a command
 Options come before the host. The key must be an Ed25519 key, with or without a
 passphrase. `-i` can be given several times, and its default is `~/.ssh/id_ed25519`.
 
+Hosts can be in `~/.config/ssh/config.yml`, with the option names of `~/.ssh/config`:
+
+```yaml
+- Host: example
+  HostName: example.com
+  Port: 2222
+  User: me
+  IdentityFile: ~/.ssh/example
+- Host: "*" # for all hosts
+  User: someone
+  ServerAliveInterval: 60
+```
+
+`ciphr-sshc example` then connects to it, and `ciphr-sshc` alone shows the hosts to
+choose from with the arrow keys and Enter. As with `ssh`, the first value of an option is
+used, and the command line comes before the file. `ServerAliveCountMax` is also supported
+and 3 by default. Other options are ignored with a
+warning.
+
+`put` and `get` copy files and directories with SFTP. Relative paths on the server start
+at the home directory:
+
+```sh
+ciphr-sshc put notes.txt photos example:backup  # into backup, if it is a directory
+ciphr-sshc get example:backup/notes.txt         # to the current directory
+ciphr-sshc get example:backup example:.profile /tmp
+```
+
+Existing files are replaced. The status is 1 if a file could not be copied.
+
 The keys of servers are kept in `~/.ssh/known_hosts`, which is shared with `ssh`. The
 program asks before it adds one, and refuses a server whose key has changed.
 
@@ -26,8 +56,8 @@ With a terminal, the editor [uim](https://github.com/minor-mn/uim) shares its la
 between this computer and servers, in `~/.local/state/uim/register`. Programs on the
 server can therefore read and replace that yank, but not the clipboard.
 
-Not supported: passwords, `ssh-agent`, `~/.ssh/config`, file transfers, and forwarding
-of ports, agents and X11.
+Not supported: passwords, `ssh-agent`, `~/.ssh/config`, and forwarding of ports,
+agents and X11.
 
 ## Library
 
@@ -82,6 +112,22 @@ A connection can run several sessions at the same time. `start(nil)` runs a logi
 With `terminal: Ciphr::SSHC::Terminal.new("xterm", 80_u32, 24_u32)`, the command gets a
 terminal, and `session.resize` changes its size.
 
+`client.keep_alive(60.seconds)` asks the server for a sign of life when the connection is
+idle, and closes it if there is none after three times.
+
+### Files
+
+```crystal
+sftp = client.sftp
+File.open("notes.txt") { |file| sftp.upload(file, "backup/notes.txt") }
+File.open("copy.txt", "w") { |file| sftp.download("backup/notes.txt", file) }
+
+sftp.children("backup")               # => ["notes.txt"]
+sftp.stat("backup/notes.txt").size    # => 120
+sftp.mkdir("backup/old")
+sftp.close
+```
+
 ### Errors
 
 All are subclasses of `Ciphr::SSHC::Error`:
@@ -92,6 +138,7 @@ All are subclasses of `Ciphr::SSHC::Error`:
 | `AuthenticationFailed` | The server accepts none of the keys |
 | `RequestRefused` | The server refuses the command or the terminal |
 | `ConnectionError` | The connection failed or was lost |
+| `SFTP::Error` | The server refuses to read or write a file |
 
 Other errors are `Socket::Error` if the server cannot be reached, and
 `Ciphr::SSH::InvalidKey` if a key file cannot be used or the passphrase is wrong.

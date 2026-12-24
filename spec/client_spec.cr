@@ -218,3 +218,48 @@ describe Ciphr::SSHC::Client do
     client.close
   end
 end
+
+describe "Ciphr::SSHC::Client#keep_alive" do
+  it "keeps a connection whose server answers" do
+    with_client do |client|
+      client.keep_alive(10.milliseconds, 1)
+      sleep 200.milliseconds
+      run(client, "status").should eq({3, "out", "err"})
+    end
+  end
+
+  it "closes a connection whose server does not answer" do
+    with_server do |port|
+      # Between them, passes everything on until it is told to stop.
+      listener = TCPServer.new("127.0.0.1", 0)
+      stopped = false
+      spawn do
+        client_side = listener.accept
+        server_side = TCPSocket.new("127.0.0.1", port)
+        { {client_side, server_side}, {server_side, client_side} }.each do |from, to|
+          spawn do
+            buffer = Bytes.new(4096)
+            while (size = from.read(buffer)) > 0
+              sleep 1.minute if stopped
+              to.write(buffer[0, size])
+            end
+          rescue IO::Error
+          end
+        end
+      end
+
+      client = Ciphr::SSHC::Client.new("127.0.0.1", "me", [KEY], listener.local_address.port) { true }
+      session = client.start("cat")
+      client.keep_alive(20.milliseconds, 2)
+      stopped = true
+      # Also while a write waits
+      spawn do
+        loop { session.write(Bytes.new(100_000)) }
+      rescue IO::Error
+      end
+      expect_raises(Ciphr::SSHC::ConnectionError, "the server does not respond") { session.wait }
+      expect_raises(Ciphr::SSHC::ConnectionError) { client.start("cat") }
+      client.close
+    end
+  end
+end

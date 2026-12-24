@@ -1,5 +1,5 @@
 name: ciphr-sshc
-version: 0.1.1
+version: 0.1.2
 
 description: |
   SSH client library in pure Crystal.
@@ -15,6 +15,9 @@ dependencies:
   ciphr-ssh:
     github: minor-mn/ciphr-ssh
     version: ">= 0.1.1"
+  libyaml:
+    github: minor-mn/libyaml-cr
+    version: ">= 0.0.2"
 
 # The specs connect to a server.
 development_dependencies:
