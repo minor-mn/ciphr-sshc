@@ -1,5 +1,6 @@
 require "option_parser"
 require "./ciphr-sshc"
+require "./ciphr-sshc/shared_register"
 
 lib LibCiphrTerminal
   struct WindowSize
@@ -122,7 +123,8 @@ begin
                end
              rescue IO::Error
              end
-             STDIN.raw { session.pipe(STDIN, STDOUT, STDERR) }
+             register = Ciphr::SSHC::SharedRegister.new(STDIN, STDOUT)
+             STDIN.raw { session.pipe(register.input, register.output, STDERR) }
            else
              # Otherwise reading a pipe blocks the output as well.
              flags = LibC.fcntl(STDIN.fd, LibC::F_GETFL)

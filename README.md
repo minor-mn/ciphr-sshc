@@ -22,6 +22,10 @@ program asks before it adds one, and refuses a server whose key has changed.
 
 The exit status is that of the command, or 255 after an error.
 
+With a terminal, the editor [uim](https://github.com/minor-mn/uim) shares its last yank
+between this computer and servers, in `~/.local/state/uim/register`. Programs on the
+server can therefore read and replace that yank, but not the clipboard.
+
 Not supported: passwords, `ssh-agent`, `~/.ssh/config`, file transfers, and forwarding
 of ports, agents and X11.
 
