@@ -31,10 +31,14 @@ module Ciphr::SSHC
     end
 
     private def read_identification : String
+      line_start = true
       MAX_LINES.times do
         line = @io.gets('\n', limit: 8192, chomp: false) || raise SSH::Disconnected.new
-        next unless line.starts_with?("SSH-")
-        break unless line.ends_with?('\n') && line.starts_with?(/SSH-(2\.0|1\.99)-/)
+        # The rest of a longer line is no line of its own.
+        continued, line_start = !line_start, line.ends_with?('\n')
+        next if continued || !line.starts_with?("SSH-")
+        # Without a regular expression, because it may not be UTF-8
+        break unless line_start && (line.starts_with?("SSH-2.0-") || line.starts_with?("SSH-1.99-"))
         return line.chomp
       end
       raise SSH::ProtocolError.new("not an SSH 2 server")

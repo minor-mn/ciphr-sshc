@@ -14,7 +14,7 @@ targets:
 dependencies:
   ciphr-ssh:
     github: minor-mn/ciphr-ssh
-    version: ">= 0.1.1"
+    version: ">= 0.1.2"
   libyaml:
     github: minor-mn/libyaml-cr
     version: ">= 0.0.2"

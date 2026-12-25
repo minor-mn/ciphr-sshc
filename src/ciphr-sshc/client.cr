@@ -11,7 +11,8 @@ module Ciphr::SSHC
   # key = Ciphr::SSH::UserKey.load("id_ed25519")
   # known_hosts = Ciphr::SSH::KnownHosts.new
   #
-  # client = Ciphr::SSHC::Client.new("example.com", "me", [key]) do |host_key|
+  # client = Ciphr::SSHC::Client.new("example.com", "me", [key],
+  #   host_key_types: known_hosts.types("example.com", 22)) do |host_key|
   #   known_hosts.check("example.com", 22, host_key).known?
   # end
   #
@@ -35,31 +36,41 @@ module Ciphr::SSHC
     @failure : String?
 
     # Connects and logs in as *user* with the first of the *keys* that the server
-    # accepts.
+    # accepts. A key of `UserKey.load_locked` asks for its passphrase only if the
+    # server would accept it.
+    #
+    # *connect_timeout* limits the wait for the connection, and then for each
+    # answer of the server until the login is complete.
     #
     # The block decides whether to trust the key of the server. The server has
     # proved that it owns it.
     #
-    # Raises `HostKeyRejected`, `AuthenticationFailed`, `ConnectionError`, or
-    # `Socket::Error` if there is no connection at all.
+    # Raises `HostKeyRejected`, `AuthenticationFailed`, `ConnectionError`,
+    # `SSH::InvalidKey` for a wrong passphrase, or `IO::Error` if there is no
+    # connection at all.
     def self.new(host : String, user : String, keys : Enumerable(SSH::UserKey), port : Int = 22,
-                 connect_timeout : Time::Span? = nil, host_key_types : Array(String) = SSH::PublicKey::TYPES,
+                 connect_timeout : Time::Span? = 30.seconds, host_key_types : Array(String) = SSH::PublicKey::TYPES,
                  &host_key_check : SSH::PublicKey -> Bool) : Client
       socket = TCPSocket.new(host, port, connect_timeout: connect_timeout)
       socket.tcp_nodelay = true
       socket.keepalive = true
-      new(ClientTransport.new(socket, host_key_types, host_key_check), user, keys)
+      socket.read_timeout = socket.write_timeout = connect_timeout
+      new(ClientTransport.new(socket, host_key_types, host_key_check), user, keys, socket)
     end
 
     # :nodoc:
-    def initialize(@transport : ClientTransport, user : String, keys : Enumerable(SSH::UserKey))
+    def initialize(@transport : ClientTransport, user : String, keys : Enumerable(SSH::UserKey), socket : TCPSocket? = nil)
       begin
         @transport.handshake
         log_in(user, keys)
+        # Later, only `#keep_alive` limits the silence.
+        socket.read_timeout = socket.write_timeout = nil if socket
       rescue ex
         disconnect(ex) if ex.is_a?(SSH::ProtocolError)
         @transport.close
         case ex
+        when IO::TimeoutError
+          raise ConnectionError.new("the server does not respond", cause: ex)
         when SSH::ProtocolError, IO::Error
           raise ConnectionError.new(ex.message, cause: ex)
         when SSH::Disconnected
@@ -198,36 +209,67 @@ module Ciphr::SSHC
       message = @transport.read
       raise SSH::ProtocolError.new("unexpected message #{message[0]}") unless message[0] == Message::SERVICE_ACCEPT
 
-      methods = nil
+      refusal = nil
+      accepted = false
       keys.each do |key|
-        @transport.send(authentication_request(user, key))
-        methods = read_authentication_reply || return
+        answer = nil
+        # Without a passphrase to ask for, the signature alone is faster.
+        if key.locked?
+          @transport.send(authentication_request(user, key, signed: false))
+          answer = read_authentication_answer || raise SSH::ProtocolError.new("login without a signature")
+        end
+        unless answer.is_a?(Refusal)
+          @transport.send(authentication_request(user, key, signed: true))
+          answer = read_authentication_answer
+        end
+
+        case answer
+        in Nil  then return
+        in Bool then raise SSH::ProtocolError.new("unexpected message #{Message::USERAUTH_PK_OK}")
+        in Refusal
+          refusal = answer
+          accepted ||= answer.partial_success
+          break unless answer.methods.includes?("publickey")
+        end
       end
-      raise AuthenticationFailed.new(methods ? "the server did not accept the key, but offers: #{methods}" : "no keys")
+
+      raise AuthenticationFailed.new("no keys") unless refusal
+      methods = refusal.methods.join(',')
+      raise AuthenticationFailed.new(accepted ? "the server accepted the key, but also requires: #{methods}" : "the server did not accept the key, but offers: #{methods}")
     end
 
-    # Returns `nil` after a success, or the methods that can continue.
-    private def read_authentication_reply : String?
+    # The methods that can continue. After a partial success, the server wants
+    # another one, too.
+    private record Refusal, methods : Array(String), partial_success : Bool
+
+    # Returns `nil` after a success, or `true` if the server would accept the key.
+    private def read_authentication_answer : Refusal | Bool | Nil
       loop do
         message = @transport.read
         case message[0]
         when Message::USERAUTH_SUCCESS then return
-        when Message::USERAUTH_FAILURE then return Reader.new(message[1..]).text
+        when Message::USERAUTH_PK_OK   then return true
+        when Message::USERAUTH_FAILURE
+          reader = Reader.new(message[1..])
+          return Refusal.new(reader.names, reader.bool)
         when Message::USERAUTH_BANNER # Only for people
         else raise SSH::ProtocolError.new("unexpected message #{message[0]}")
         end
       end
     end
 
-    private def authentication_request(user : String, key : SSH::UserKey) : Bytes
+    # Without a signature, it asks whether the server would accept the key.
+    private def authentication_request(user : String, key : SSH::UserKey, signed : Bool) : Bytes
       request = Writer.build(Message::USERAUTH_REQUEST) do |w|
         w.string(user)
         w.string("ssh-connection")
         w.string("publickey")
-        w.bool(true)
+        w.bool(signed)
         w.string(key.public_key.type)
         w.string(key.public_key.blob)
       end
+      return request unless signed
+
       signature = key.sign(Writer.build do |w|
         w.string(@transport.session_id)
         w.bytes(request)

@@ -75,7 +75,8 @@ require "ciphr-sshc"
 key = Ciphr::SSH::UserKey.load("id_ed25519")
 known_hosts = Ciphr::SSH::KnownHosts.new     # ~/.ssh/known_hosts, or another path
 
-client = Ciphr::SSHC::Client.new("example.com", "me", [key], port: 22) do |host_key|
+client = Ciphr::SSHC::Client.new("example.com", "me", [key], port: 22,
+  host_key_types: known_hosts.types("example.com", 22)) do |host_key|
   known_hosts.check("example.com", 22, host_key).known?
 end
 
@@ -85,11 +86,15 @@ client.close
 ```
 
 The block decides whether to trust the server. `host_key.fingerprint` is the
-`SHA256:...` that `ssh` shows. If the server may have several keys, pass
-`host_key_types: known_hosts.types("example.com", 22)` to get the known one.
+`SHA256:...` that `ssh` shows. A server can have several keys: with `host_key_types`, it
+uses a known one.
 
-For a key with a passphrase, use `UserKey.load(path, passphrase)`, or a block that
-is only called if there is one.
+For a key with a passphrase, use `UserKey.load(path, passphrase)`. Or use
+`UserKey.load_locked(path) { ... }`: the block returns the passphrase, and is only called
+if the server would accept the key.
+
+`connect_timeout`, 30 seconds by default, limits the wait for the connection and for each
+answer until the login is complete.
 
 ### Sessions
 
@@ -105,7 +110,7 @@ session.wait          # => 0, the exit status
 session.close
 ```
 
-Output and errors share a buffer of 1 MiB. If a command writes many errors, read them
+Output and errors share a buffer of 4 MiB. If a command writes many errors, read them
 in another fiber, as `run` does.
 
 A connection can run several sessions at the same time. `start(nil)` runs a login shell.
@@ -114,6 +119,9 @@ terminal, and `session.resize` changes its size.
 
 `client.keep_alive(60.seconds)` asks the server for a sign of life when the connection is
 idle, and closes it if there is none after three times.
+
+If the command ends without reading all of `input`, `run` still takes one more part from
+it. Do not use the same `input` for another command.
 
 ### Files
 
