@@ -32,7 +32,7 @@ end
 private def with_server(terminals = true, &)
   server = Ciphr::SSHD::Server.new(HOST_KEY)
   server.terminals = terminals
-  server.authenticate { |user, key| user == "me" && key == KEY.public_key }
+  server.authenticate { |user, key| user == "me" ? key == KEY.public_key : user == "locked" && key != KEY.public_key }
   server.handle { |session| handle(session) }
   listener = TCPServer.new("127.0.0.1", 0)
   spawn { server.listen(listener) }
@@ -180,6 +180,49 @@ describe Ciphr::SSHC::Client do
         Ciphr::SSHC::Client.new("127.0.0.1", "me", [KEY], listener.local_address.port) { true }
       end
       listener.close
+    end
+  end
+
+  it "reads any greeting of a server" do
+    server_line = "SSH-2.0-caf\xe9\r\n"
+    {server_line, "x" * 8192 + "SSH-1.5-no\r\n" + server_line}.each do |greeting|
+      listener = TCPServer.new("127.0.0.1", 0)
+      # Then it is silent.
+      spawn do
+        socket = listener.accept
+        socket << greeting
+        socket.flush
+        sleep 10.seconds
+      end
+      expect_raises(Ciphr::SSHC::ConnectionError, "the server does not respond") do
+        Ciphr::SSHC::Client.new("127.0.0.1", "me", [KEY], listener.local_address.port, connect_timeout: 100.milliseconds) { true }
+      end
+      listener.close
+    end
+  end
+
+  it "limits the time only until the login" do
+    with_server do |port|
+      client = Ciphr::SSHC::Client.new("127.0.0.1", "me", [KEY], port, connect_timeout: 200.milliseconds) { true }
+      sleep 400.milliseconds
+      run(client, "status").should eq({3, "out", "err"})
+      client.close
+    end
+  end
+
+  it "asks for the passphrase only of a key that the server accepts" do
+    file = File.join(__DIR__, "fixtures", "encrypted")
+    asked = 0
+    locked = -> { Ciphr::SSH::UserKey.load_locked(file) { asked += 1; "pass phrase" } }
+    with_server do |port|
+      Ciphr::SSHC::Client.new("127.0.0.1", "me", [locked.call, KEY], port) { true }.close
+      asked.should eq 0
+      Ciphr::SSHC::Client.new("127.0.0.1", "locked", [locked.call], port) { true }.close
+      asked.should eq 1
+      wrong = Ciphr::SSH::UserKey.load_locked(file) { "x" }
+      expect_raises(Ciphr::SSH::InvalidKey, "wrong passphrase") do
+        Ciphr::SSHC::Client.new("127.0.0.1", "locked", [wrong], port) { true }
+      end
     end
   end
 

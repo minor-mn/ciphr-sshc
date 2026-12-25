@@ -133,12 +133,14 @@ command = arguments.empty? ? nil : arguments.join(' ')
 
 begin
   key_files << (Path.home / ".ssh" / "id_ed25519").to_s if key_files.empty?
+  key_file = nil
   keys = key_files.map do |file|
-    Ciphr::SSH::UserKey.load(file) do
+    key_file = file
+    # Asks later, and only for a key that the server accepts
+    Ciphr::SSH::UserKey.load_locked(file) do
+      key_file = file
       ask("Passphrase for #{file}: ", hidden: true) || fail("no terminal to ask for the passphrase")
     end
-  rescue ex : Ciphr::SSH::InvalidKey
-    fail("#{file}: #{ex.message}")
   end
 
   known_hosts = Ciphr::SSH::KnownHosts.new(known_hosts_file)
@@ -207,6 +209,8 @@ begin
   session.exit_signal.try { |signal| STDERR.puts "ciphr-sshc: the command was ended by the signal #{signal}" }
   client.close
   exit status
+rescue ex : Ciphr::SSH::InvalidKey
+  fail("#{key_file}: #{ex.message}")
 rescue ex : Ciphr::SSHC::Error | IO::Error
   fail(ex.message)
 end
