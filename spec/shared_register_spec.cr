@@ -92,6 +92,18 @@ describe Ciphr::SSHC::SharedRegister do
     end
   end
 
+  it "bounds pending get responses" do
+    with_register do |register, terminal, _, _|
+      (Ciphr::SSHC::SharedRegister::MAX_PENDING + 20).times { register.output.print GET }
+      # At most MAX_PENDING answers queued while input is not being read.
+      Ciphr::SSHC::SharedRegister::MAX_PENDING.times do
+        read(register.input, 13).should eq "\e]7520;empty\a"
+      end
+      terminal.print "done"
+      read(register.input, 4).should eq "done"
+    end
+  end
+
   it "returns the end of the input" do
     with_register do |register, terminal|
       terminal.close

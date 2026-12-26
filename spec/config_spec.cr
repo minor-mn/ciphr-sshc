@@ -12,8 +12,10 @@ private CONFIG = Ciphr::SSHC::Config.new(<<-YAML)
     ForwardAgent: no
     ServerAliveInterval: 60
     ServerAliveCountMax: 5
+    SharedRegister: no
   - Host: [web1, web2]
     identityfile: [/keys/a, /keys/b]
+    SharedRegister: yes
   - Host: "*.test !old.test"
     User: tester
   - Host: "*"
@@ -30,7 +32,10 @@ describe Ciphr::SSHC::Config do
     host.user.should eq "me"
     host.identity_files.should eq [(Path.home / ".ssh" / "example").to_s, "/keys/all"]
     {host.server_alive_interval, host.server_alive_count}.should eq({60, 5})
+    host.shared_register.should be_false
     host.ignored.should eq ["forwardagent"]
+    CONFIG.find("web1").shared_register.should be_true
+    CONFIG.find("other").shared_register.should be_nil
   end
 
   it "matches several names and patterns" do
@@ -62,5 +67,7 @@ describe Ciphr::SSHC::Config do
       config = Ciphr::SSHC::Config.new("- Host: a\n  Port: #{port}")
       expect_raises(Ciphr::SSHC::Config::Error, "invalid Port of a") { config.find("a") }
     end
+    config = Ciphr::SSHC::Config.new("- Host: a\n  SharedRegister: maybe")
+    expect_raises(Ciphr::SSHC::Config::Error, "invalid SharedRegister of a") { config.find("a") }
   end
 end

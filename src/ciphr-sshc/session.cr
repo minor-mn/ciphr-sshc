@@ -58,29 +58,80 @@ module Ciphr::SSHC
     #
     # Without *input*, the command gets an empty one.
     def pipe(input : IO?, output : IO, error : IO) : Int32
+      events = ::Channel(::Exception?).new(3)
+      failure : ::Exception? = nil
+      abort = ->(ex : ::Exception) do
+        @monitor.synchronize do
+          failure ||= ex
+          @end_of_input = true
+          @monitor.broadcast
+        end
+        finish
+        events.send(ex)
+      end
+
       if input
         spawn do
-          IO.copy(input, self)
-          close_input
-        rescue IO::Error
-          # The command has ended, or the input cannot be read.
+          copy_input(input)
+        rescue ex
+          abort.call(ex)
         end
       else
         close_input
       end
 
-      errors_done = ::Channel(::Exception?).new(1)
       spawn do
         IO.copy(stderr, error)
-        errors_done.send(nil)
+        events.send(nil)
       rescue ex
-        errors_done.send(ex)
+        abort.call(ex)
       end
-      IO.copy(self, output)
-      errors_done.receive.try { |ex| raise ex }
+
+      spawn do
+        IO.copy(self, output)
+        events.send(nil)
+      rescue ex
+        abort.call(ex)
+      end
+
+      2.times do
+        if ex = events.receive
+          raise ex
+        end
+      end
+      @monitor.synchronize { failure }.try { |ex| raise ex }
       wait
     ensure
+      @monitor.synchronize do
+        @end_of_input = true
+        @monitor.broadcast
+      end
       close
+    end
+
+    private def copy_input(input : IO) : Nil
+      buffer = Bytes.new(MAX_DATA_SIZE)
+      loop do
+        size = begin
+          input.read(buffer)
+        rescue ex
+          begin
+            close_input
+          rescue IO::Error
+          end
+          raise ex
+        end
+        break if size == 0
+        write_input { write(buffer[0, size]) }
+      end
+      write_input { close_input }
+    end
+
+    private def write_input(&) : Nil
+      yield
+    rescue ex : IO::Error
+      return if @monitor.synchronize { @close_received || @closing }
+      raise ConnectionError.new(@failure || ex.message, cause: ex)
     end
 
     # Tells the command the new size of the terminal.

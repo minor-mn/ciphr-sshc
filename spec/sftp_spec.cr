@@ -85,7 +85,7 @@ describe Ciphr::SSHC::SFTP do
       input.close
       expect_raises(IO::Error) { sftp.upload(input, File.join(directory, "file")) }
       output.close
-      sftp.children(directory).should eq ["file"]
+      sftp.children(directory).should be_empty
       sftp.stat(directory).directory?.should be_true
     end
   end
@@ -120,6 +120,51 @@ describe Ciphr::SSHC::SFTP do
     end
     with_sftp(fake(VERSION, packet(105, 0) { })) do |sftp, _|
       expect_raises(Ciphr::SSHC::ConnectionError) { sftp.stat("x") }
+    end
+  end
+
+  it "rejects EOF status for write, mkdir and close" do
+    eof = ->(id : Int32) { packet(101, id) { |w| w.uint32(1) } }
+    ok = ->(id : Int32) { packet(101, id) { |w| w.uint32(0) } }
+
+    with_sftp(fake(VERSION, eof.call(0))) do |sftp, _|
+      expect_raises(Ciphr::SSHC::SFTP::Error) { sftp.mkdir("dir") }
+    end
+    with_sftp(fake(VERSION, HANDLE, eof.call(1), ok.call(2))) do |sftp, _|
+      expect_raises(Ciphr::SSHC::SFTP::Error) { sftp.upload(IO::Memory.new("a"), "file") }
+    end
+    with_sftp(fake(VERSION, HANDLE, ok.call(1), eof.call(2))) do |sftp, _|
+      expect_raises(Ciphr::SSHC::SFTP::Error) { sftp.upload(IO::Memory.new("a"), "file") }
+    end
+  end
+
+  it "drains stderr so it does not stall SFTP replies" do
+    serve = ->(session : Ciphr::SSHD::Session) do
+      spawn do
+        6.times { session.stderr.write(Bytes.new(1_000_000)) }
+      rescue IO::Error
+      end
+      Ciphr::SSHD::SFTP.new(session, session).run
+    end
+    with_sftp(serve) do |sftp, directory|
+      path = File.join(directory, "file")
+      sftp.upload(IO::Memory.new("hello"), path)
+      sftp.stat(path).size.should eq 5
+    end
+  end
+
+  it "preserves existing remote files when upload fails" do
+    with_sftp do |sftp, directory|
+      path = File.join(directory, "existing")
+      File.write(path, "old")
+
+      input, output = IO.pipe
+      input.close
+      expect_raises(IO::Error) { sftp.upload(input, path) }
+      output.close
+
+      File.read(path).should eq "old"
+      Dir.children(directory).should eq ["existing"]
     end
   end
 end
@@ -164,18 +209,83 @@ describe Ciphr::SSHC::Transfer do
     end
   end
 
+  it "preserves existing local files when download fails" do
+    attributes = packet(105, 0) { |w| w.uint32(5); w.uint64(5); w.uint32(0o100644) }
+    stat_attrs = packet(105, 1) { |w| w.uint32(5); w.uint64(5); w.uint32(0o100644) }
+    denied = packet(101, 2) { |w| w.uint32(3); w.string("permission denied"); w.string("") }
+    with_sftp(fake(VERSION, attributes, stat_attrs, denied)) do |sftp, directory|
+      target = File.join(directory, "existing")
+      File.write(target, "abc")
+
+      failures, _ = transfer(sftp) { |t| t.get(["remote_file"], target) }
+      failures.should eq 1
+      File.read(target).should eq "abc"
+      Dir.children(directory).should eq ["existing"]
+    end
+  end
+
+  it "skips symbolic links and does not follow target links" do
+    with_sftp do |sftp, directory|
+      outside = File.join(directory, "outside")
+      outside_dir = File.join(directory, "outside_dir")
+      File.write(outside, "secret")
+      Dir.mkdir(outside_dir)
+
+      source = File.join(directory, "source")
+      Dir.mkdir(source)
+      File.write(File.join(source, "regular"), "ok")
+      File.symlink(outside, File.join(source, "file_link"))
+      File.symlink(source, File.join(source, "loop_link"))
+
+      remote = File.join(directory, "remote")
+      failures, _ = transfer(sftp) { |t| t.put([source], remote) }
+      failures.should eq 2
+      Dir.children(remote).sort!.should eq ["regular"]
+      File.read(File.join(remote, "regular")).should eq "ok"
+
+      # Add symlinks on the remote side and verify get skips them.
+      File.symlink(outside, File.join(remote, "remote_file_link"))
+      File.symlink(remote, File.join(remote, "remote_loop_link"))
+
+      local = File.join(directory, "local")
+      Dir.mkdir(local)
+      failures, _ = transfer(sftp) { |t| t.get([remote], local) }
+      failures.should eq 2
+      Dir.children(File.join(local, "remote")).sort!.should eq ["regular"]
+
+      # Existing symlinks at the download target must not be followed.
+      target_file_link = File.join(directory, "target_link")
+      File.symlink(outside, target_file_link)
+      failures, _ = transfer(sftp) { |t| t.get([File.join(remote, "regular")], target_file_link) }
+      failures.should eq 1
+      File.read(outside).should eq "secret"
+
+      target_parent = File.join(directory, "target_parent")
+      Dir.mkdir(target_parent)
+      File.symlink(outside_dir, File.join(target_parent, "remote"))
+      failures, _ = transfer(sftp) { |t| t.get([remote], target_parent) }
+      failures.should eq 1
+      Dir.children(outside_dir).should be_empty
+    end
+  end
+
   it "splits hosts and paths" do
     {
-      "host:"         => {"host", ""},
-      "me@host:a:b"   => {"me@host", "a:b"},
-      "host:~/a"      => {"host", "a"},
-      "host:~"        => {"host", ""},
-      "host:/a b"     => {"host", "/a b"},
-      "me@[::1]:file" => {"me@::1", "file"},
-      "[::1]:/file"   => {"::1", "/file"},
-      "host"          => nil,
-      "./a:b"         => nil,
-      "/a:b"          => nil,
+      "host:"                 => {"host", ""},
+      "me@host:a:b"           => {"me@host", "a:b"},
+      "host:foo@bar:baz"      => {"host", "foo@bar:baz"},
+      "user@host:foo@bar:baz" => {"user@host", "foo@bar:baz"},
+      "[::1]:foo@bar:baz"     => {"::1", "foo@bar:baz"},
+      "host:~/a"              => {"host", "a"},
+      "host:~"                => {"host", ""},
+      "host:/a b"             => {"host", "/a b"},
+      "me@[::1]:file"         => {"me@::1", "file"},
+      "[::1]:/file"           => {"::1", "/file"},
+      "host"                  => nil,
+      "@host:path"            => nil,
+      "[a/b]:c"               => nil,
+      "./a:b"                 => nil,
+      "/a:b"                  => nil,
     }.each { |argument, result| Ciphr::SSHC::Transfer.split(argument).should eq result }
   end
 end

@@ -58,6 +58,26 @@ private def run(client, command, input = nil) : {Int32, String, String}
   {status, output.to_s, error.to_s}
 end
 
+private class FailingInput < IO
+  def read(slice : Bytes) : Int32
+    raise IO::Error.new("read failed")
+  end
+
+  def write(slice : Bytes) : Nil
+    raise IO::Error.new("not writable")
+  end
+end
+
+private class FailingOutput < IO
+  def read(slice : Bytes) : Int32
+    0
+  end
+
+  def write(slice : Bytes) : Nil
+    raise IO::Error.new("write failed")
+  end
+end
+
 describe Ciphr::SSHC::Client do
   it "runs commands" do
     with_client do |client|
@@ -77,6 +97,19 @@ describe Ciphr::SSHC::Client do
       (output.to_slice == data).should be_true
       run(client, "zeros")[1].bytesize.should eq 20_000_000
       run(client, "errors")[2].bytesize.should eq 20_000_000
+      client.run("zeros").should eq 0
+      client.run("errors").should eq 0
+    end
+  end
+
+  it "stops pipe promptly on input or stderr write errors" do
+    with_client do |client|
+      expect_raises(IO::Error, "read failed") do
+        client.run("cat", input: FailingInput.new)
+      end
+      expect_raises(IO::Error, "write failed") do
+        client.run("errors", error: FailingOutput.new)
+      end
     end
   end
 

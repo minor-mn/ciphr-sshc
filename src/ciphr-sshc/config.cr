@@ -25,12 +25,12 @@ module Ciphr::SSHC
 
     # The options for a host. *ignored* are the names of unsupported ones.
     record Host, name : String, hostname : String, port : Int32?, user : String?, identity_files : Array(String),
-      server_alive_interval : Int32?, server_alive_count : Int32?, ignored : Array(String)
+      server_alive_interval : Int32?, server_alive_count : Int32?, shared_register : Bool?, ignored : Array(String)
 
     # The options of an entry by their names in lower case.
     private record Entry, patterns : Array(String), options : Hash(String, Array(String))
 
-    private OPTIONS = {"hostname", "port", "user", "identityfile", "serveraliveinterval", "serveralivecountmax"}
+    private OPTIONS = {"hostname", "port", "user", "identityfile", "serveraliveinterval", "serveralivecountmax", "sharedregister"}
 
     # Always so in this program
     private IMPLIED = {"identitiesonly"}
@@ -80,7 +80,17 @@ module Ciphr::SSHC
         identity_files: (options["identityfile"]? || [] of String).map { |file| Path[file].expand(home: true).to_s }.uniq!,
         server_alive_interval: number(options, name, "ServerAliveInterval", 0..86400),
         server_alive_count: number(options, name, "ServerAliveCountMax", 0..1000),
+        shared_register: boolean(options, name, "SharedRegister"),
         ignored: options.keys.reject(&.in?(OPTIONS)).reject(&.in?(IMPLIED)))
+    end
+
+    private def boolean(options, host : String, key : String) : Bool?
+      text = options[key.downcase]?.try(&.first) || return
+      case text.downcase
+      when "yes", "true" then true
+      when "no", "false" then false
+      else                    raise Error.new("invalid #{key} of #{host}: #{text}")
+      end
     end
 
     private def number(options, host : String, key : String, range : Range(Int32, Int32)) : Int32?

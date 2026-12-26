@@ -26,11 +26,23 @@ module Ciphr::SSHC
 
     private REQUEST_SUCCESS = 81_u8
 
+    # Discards everything written to it.
+    private class Discard < IO
+      INSTANCE = new
+
+      def read(slice : Bytes) : Int32
+        0
+      end
+
+      def write(slice : Bytes) : Nil
+      end
+    end
+
     @sessions = {} of UInt32 => Session
     @mutex = Mutex.new
     @next_id = 0_u32
     @ended = false
-    @last_received : Time = Time.utc
+    @last_received : Time::Instant = Time.instant
 
     # Why the connection was closed, if this side did it
     @failure : String?
@@ -86,7 +98,7 @@ module Ciphr::SSHC
     # status, or 255 if a signal ended it. See `Session#pipe`.
     #
     # Raises `RequestRefused` or `ConnectionError`.
-    def run(command : String?, input : IO? = nil, output : IO = IO::Memory.new, error : IO = IO::Memory.new) : Int32
+    def run(command : String?, input : IO? = nil, output : IO = Discard::INSTANCE, error : IO = Discard::INSTANCE) : Int32
       start(command).pipe(input, output, error)
     end
 
@@ -151,15 +163,15 @@ module Ciphr::SSHC
         unanswered = 0
         waiting_since = @last_received
         loop do
-          # The clock may have been changed.
-          sleep (waiting_since + interval - Time.utc).clamp(Time::Span.zero, interval)
+          remaining = waiting_since + interval - Time.instant
+          sleep remaining if remaining.positive?
           break if @ended
           if @last_received > waiting_since
             unanswered = 0
             waiting_since = @last_received
             next
           end
-          next if Time.utc < waiting_since + interval
+          next if Time.instant < waiting_since + interval
 
           unanswered += 1
           if count > 0 && unanswered > count
@@ -167,7 +179,7 @@ module Ciphr::SSHC
             @transport.close
             break
           end
-          waiting_since = Time.utc
+          waiting_since = Time.instant
           # Sending may block if the server does not read.
           spawn { ask_for_life }
         end
@@ -280,7 +292,7 @@ module Ciphr::SSHC
     private def read_messages : Nil
       loop do
         message = @transport.read
-        @last_received = Time.utc
+        @last_received = Time.instant
         dispatch(message)
       end
     rescue ex : SSH::ProtocolError

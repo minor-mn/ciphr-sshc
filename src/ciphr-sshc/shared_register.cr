@@ -24,6 +24,9 @@ module Ciphr::SSHC
     # Time for the terminal to answer. uim itself waits for 2 seconds.
     TIMEOUT = 1.second
 
+    # Unanswered get requests that may wait at the same time.
+    MAX_PENDING = 4
+
     private enum Mode
       Unknown
       # The terminal answers.
@@ -42,8 +45,11 @@ module Ciphr::SSHC
       Path.home / ".local" / "state" / "uim" / "register"
     end
 
+    @mutex = Mutex.new
     @mode = Mode::Unknown
-    @unanswered = 0
+    @waiting = false
+    @pending = 0
+    @answering = false
     @chunks = ::Channel(Bytes).new
     @seen = 0
 
@@ -53,24 +59,57 @@ module Ciphr::SSHC
     # Handles a sequence that starts with `PREFIX`. *body* is its content.
     protected def receive(sequence : Bytes, body : String) : Nil
       command, _, content = body.partition(';')
-      save(content) if command == "set" && !@mode.terminal?
-      @terminal_output.write(sequence) unless @mode.file?
+      mode = @mutex.synchronize { @mode }
+      save(content) if command == "set" && !mode.terminal?
+      @terminal_output.write(sequence) unless mode.file?
       return unless body == "get"
-      case @mode
-      when .unknown? then wait_for_terminal
-      when .file?    then answer
+
+      action = @mutex.synchronize do
+        next :none if @mode.terminal?
+        @pending += 1 if @pending < MAX_PENDING
+        case @mode
+        when .unknown?
+          if @waiting
+            :none
+          else
+            @waiting = true
+            :wait
+          end
+        when .file?
+          if @answering
+            :none
+          else
+            @answering = true
+            :answer
+          end
+        else
+          :none
+        end
+      end
+
+      case action
+      when :wait   then wait_for_terminal
+      when :answer then spawn_answer_worker
       end
     end
 
     private def wait_for_terminal : Nil
-      @unanswered += 1
-      return if @unanswered > 1
       spawn do
         sleep @timeout
-        if @mode.unknown?
-          @mode = Mode::File
-          @unanswered.times { answer }
+        should_answer = @mutex.synchronize do
+          if @mode.unknown?
+            @mode = Mode::File
+            if !@answering && @pending > 0
+              @answering = true
+              true
+            else
+              false
+            end
+          else
+            false
+          end
         end
+        spawn_answer_worker if should_answer
       end
     end
 
@@ -102,21 +141,42 @@ module Ciphr::SSHC
     end
 
     private def look_for_answer(chunk : Bytes) : Nil
-      return if @mode.terminal?
+      return if @mutex.synchronize { @mode.terminal? }
       chunk.each do |byte|
         @seen = byte == PREFIX[@seen] ? @seen + 1 : (byte == PREFIX[0] ? 1 : 0)
         next if @seen < PREFIX.size
         @seen = 0
-        return @mode = Mode::Terminal
+        @mutex.synchronize do
+          @mode = Mode::Terminal
+          @pending = 0
+        end
+        return
       end
     end
 
-    # In its own fiber, because the server may not read before its output is read.
-    private def answer : Nil
-      data = "\e]7520;#{load || "empty"}\a".to_slice
+    # Runs a single fiber for answers, because the server may not read before
+    # its output is read, and reads the file only when sending the next answer.
+    private def spawn_answer_worker : Nil
       spawn do
-        @chunks.send(data)
+        loop do
+          has_request = @mutex.synchronize do
+            if @pending > 0 && @mode.file?
+              @pending -= 1
+              true
+            else
+              @answering = false
+              false
+            end
+          end
+          break unless has_request
+          data = "\e]7520;#{load || "empty"}\a".to_slice
+          @chunks.send(data)
+        end
       rescue ::Channel::ClosedError
+        @mutex.synchronize do
+          @pending = 0
+          @answering = false
+        end
       end
     end
 
@@ -141,7 +201,8 @@ module Ciphr::SSHC
 
     private def load : String?
       return if (::File.info?(@path).try(&.size) || 0) > LIMIT
-      content = ::File.read(@path)
+      content = ::File.open(@path) { |file| file.gets_to_end }
+      return if content.bytesize > LIMIT
       content if valid?(content)
     rescue IO::Error
     end
