@@ -45,7 +45,7 @@ ciphr-sshc get example:backup/notes.txt         # to the current directory
 ciphr-sshc get example:backup example:.profile /tmp
 ```
 
-Existing files are replaced. The status is 1 if a file could not be copied.
+Existing files are replaced, and symbolic links are skipped. The status is 1 if a file could not be copied.
 
 The keys of servers are kept in `~/.ssh/known_hosts`, which is shared with `ssh`. The
 program asks before it adds one, and refuses a server whose key has changed.
@@ -54,7 +54,8 @@ The exit status is that of the command, or 255 after an error.
 
 With a terminal, the editor [uim](https://github.com/minor-mn/uim) shares its last yank
 between this computer and servers, in `~/.local/state/uim/register`. Programs on the
-server can therefore read and replace that yank, but not the clipboard.
+server can therefore read and replace that yank, but not the clipboard. Set
+`SharedRegister: no` for a host in `~/.config/ssh/config.yml` to disable this.
 
 Not supported: passwords, `ssh-agent`, `~/.ssh/config`, and forwarding of ports,
 agents and X11.

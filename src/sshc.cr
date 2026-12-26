@@ -194,8 +194,12 @@ begin
                end
              rescue IO::Error
              end
-             register = Ciphr::SSHC::SharedRegister.new(STDIN, STDOUT)
-             STDIN.raw { session.pipe(register.input, register.output, STDERR) }
+             if options.shared_register != false
+               register = Ciphr::SSHC::SharedRegister.new(STDIN, STDOUT)
+               STDIN.raw { session.pipe(register.input, register.output, STDERR) }
+             else
+               STDIN.raw { session.pipe(STDIN, STDOUT, STDERR) }
+             end
            else
              # Otherwise reading a pipe blocks the output as well.
              flags = LibC.fcntl(STDIN.fd, LibC::F_GETFL)

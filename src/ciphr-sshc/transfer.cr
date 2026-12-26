@@ -9,7 +9,7 @@ module Ciphr::SSHC
     # The number of files and directories that could not be copied.
     getter failures = 0
 
-    @shown : Time = Time.unix(0)
+    @shown : Time::Instant?
 
     # Shows the progress on *status* if *terminal*, and errors always.
     def initialize(@sftp : SFTP, @status : IO, @terminal : Bool)
@@ -18,7 +18,7 @@ module Ciphr::SSHC
     # Splits `host:path`. Returns `nil` without a colon. An IPv6 address needs
     # brackets.
     def self.split(argument : String) : {String, String}?
-      match = argument.match(/\A((?:[^@\/]*@)?(?:\[[^\]]*\]|[^:\[\/]+)):(.*)\z/m) || return
+      match = argument.match(/\A((?:[^@:\/\[\]]+@)?(?:\[[^\]\/]+\]|[^@:\[\]\/]+)):(.*)\z/m) || return
       host = match[1].gsub(/[\[\]]/, "")
       path = match[2]
       # Relative paths start there anyway.
@@ -48,7 +48,12 @@ module Ciphr::SSHC
       sources.each do |source|
         guard do
           # The path may end in `..`, for example.
-          name = File.basename(directory ? @sftp.real_path(source) : source)
+          base = File.basename(source)
+          name = if directory
+                   base.in?("", "/", ".", "..") ? File.basename(@sftp.real_path(source)) : base
+                 else
+                   base
+                 end
           get(source, directory ? File.join(target, name) : target)
         end
       end
@@ -56,14 +61,19 @@ module Ciphr::SSHC
 
     private def put(source : String, target : String) : Nil
       guard do
-        info = File.info(source)
+        info = File.info(source, follow_symlinks: false)
         if info.directory?
-          unless @sftp.stat?(target).try(&.directory?)
+          if existing = @sftp.lstat?(target)
+            return report("#{target}: not a directory") unless existing.directory?
+          else
             # The owner must be able to write into it.
             @sftp.mkdir(target, info.permissions.value & 0o777 | 0o700)
           end
           Dir.children(source).sort!.each { |name| put(File.join(source, name), File.join(target, name)) }
         elsif info.file?
+          if (existing = @sftp.lstat?(target)) && !existing.file?
+            return report("#{target}: not a regular file")
+          end
           File.open(source) do |file|
             show(source, info.size) do |progress|
               @sftp.upload(file, target, info.permissions.value & 0o777) { |size| progress.call(size) }
@@ -77,19 +87,39 @@ module Ciphr::SSHC
 
     private def get(source : String, target : String) : Nil
       guard do
-        attributes = @sftp.stat(source)
+        attributes = @sftp.lstat(source)
         if attributes.directory?
-          Dir.mkdir(target, attributes.permissions | 0o700) unless File.directory?(target)
+          if existing = File.info?(target, follow_symlinks: false)
+            return report("#{target}: not a directory") unless existing.directory?
+          else
+            Dir.mkdir(target, attributes.permissions | 0o700)
+          end
           @sftp.children(source).each { |name| get(File.join(source, name), File.join(target, name)) }
         elsif attributes.file?
-          File.open(target, "w", perm: attributes.permissions) do |file|
-            show(source, attributes.size) do |progress|
-              @sftp.download(source, file) { |size| progress.call(size) }
-            end
+          if (existing = File.info?(target, follow_symlinks: false)) && !existing.file?
+            return report("#{target}: not a regular file")
           end
+          download_file(source, target, attributes)
         else
           report("#{source}: not a regular file")
         end
+      end
+    end
+
+    private def download_file(source : String, target : String, attributes : SFTP::Attributes) : Nil
+      file = File.tempfile(".ciphr-", ".tmp", dir: File.dirname(target))
+      replaced = false
+      begin
+        show(source, attributes.size) do |progress|
+          @sftp.download(source, file) { |size| progress.call(size) }
+        end
+        file.close
+        File.chmod(file.path, attributes.permissions)
+        File.rename(file.path, target)
+        replaced = true
+      ensure
+        file.close unless file.closed?
+        File.delete?(file.path) unless replaced
       end
     end
 
@@ -105,12 +135,13 @@ module Ciphr::SSHC
     end
 
     private def show(name : String, total : Int, & : Proc(Int32, Nil) ->) : Nil
-      started = Time.utc
+      started = Time.instant
       done = 0_i64
       progress = ->(size : Int32) do
         done += size
-        now = Time.utc
-        if @terminal && now - @shown >= 100.milliseconds
+        now = Time.instant
+        shown = @shown
+        if @terminal && (!shown || now - shown >= 100.milliseconds)
           @shown = now
           percent = total > 0 ? Math.min(done * 100 // total, 100) : 100
           @status << "\r\e[K" << clean(name) << "  " << percent << "%  " << speed(done, now - started)
@@ -124,7 +155,7 @@ module Ciphr::SSHC
         @status << "\r\e[K" if @terminal
         raise ex
       end
-      @status << "\r\e[K" << clean(name) << "  " << done.humanize_bytes << "  " << speed(done, Time.utc - started) << '\n' if @terminal
+      @status << "\r\e[K" << clean(name) << "  " << done.humanize_bytes << "  " << speed(done, Time.instant - started) << '\n' if @terminal
     end
 
     private def speed(size : Int64, time : Time::Span) : String
