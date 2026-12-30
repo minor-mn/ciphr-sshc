@@ -200,3 +200,5 @@ ChaCha20 a server that supports the strict key exchange (OpenSSH 9.6 and later).
 ```sh
 crystal spec
 ```
+
+The Kitty graphics protocol is not supported; its escape sequences are dropped to prevent servers from probing local files.

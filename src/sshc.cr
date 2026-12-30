@@ -3,6 +3,7 @@ require "./ciphr-sshc"
 require "./ciphr-sshc/config"
 require "./ciphr-sshc/menu"
 require "./ciphr-sshc/shared_register"
+require "./ciphr-sshc/terminal_output"
 require "./ciphr-sshc/transfer"
 
 lib LibCiphrTerminal
@@ -185,6 +186,8 @@ begin
   end
 
   STDOUT.sync = true
+  output = STDOUT.tty? ? Ciphr::SSHC::TerminalOutput.new(STDOUT) : STDOUT
+  error = STDERR.tty? ? Ciphr::SSHC::TerminalOutput.new(STDERR) : STDERR
   env = ENV.to_h.select { |variable, _| variable == "LANG" || variable.starts_with?("LC_") }
   if STDIN.tty? && (command.nil? || force_terminal)
     terminal = Ciphr::SSHC::Terminal.new(ENV["TERM"]? || "vt100", *window_size)
@@ -208,17 +211,17 @@ begin
              rescue IO::Error
              end
              if options.shared_register != false
-               register = Ciphr::SSHC::SharedRegister.new(STDIN, STDOUT)
-               STDIN.raw { session.pipe(register.input, register.output, STDERR) }
+               register = Ciphr::SSHC::SharedRegister.new(STDIN, output)
+               STDIN.raw { session.pipe(register.input, register.output, error) }
              else
-               STDIN.raw { session.pipe(STDIN, STDOUT, STDERR) }
+               STDIN.raw { session.pipe(STDIN, output, error) }
              end
            else
              # Otherwise reading a pipe blocks the output as well.
              flags = LibC.fcntl(STDIN.fd, LibC::F_GETFL)
              LibC.fcntl(STDIN.fd, LibC::F_SETFL, flags | LibC::O_NONBLOCK)
              begin
-               session.pipe(STDIN, STDOUT, STDERR)
+               session.pipe(STDIN, output, error)
              ensure
                LibC.fcntl(STDIN.fd, LibC::F_SETFL, flags)
              end
