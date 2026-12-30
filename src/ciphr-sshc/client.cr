@@ -38,7 +38,7 @@ module Ciphr::SSHC
       end
     end
 
-    @sessions = {} of UInt32 => Session
+    @sessions = {} of UInt32 => ChannelSession::Channel
     @mutex = Mutex.new
     @next_id = 0_u32
     @ended = false
@@ -143,7 +143,7 @@ module Ciphr::SSHC
 
         accepted = session.request(type) { |w| w.string(argument) if argument }
         raise RequestRefused.new("the server refused the request #{type}") unless accepted
-        session
+        ChannelSession.new(session)
       rescue ex
         session.close
         raise ex
@@ -203,8 +203,8 @@ module Ciphr::SSHC
       @transport.close
     end
 
-    private def open_session : Session
-      session = Session.new(@transport)
+    private def open_session : ChannelSession::Channel
+      session = ChannelSession::Channel.new(@transport)
       id = 0_u32
       @mutex.synchronize do
         raise ConnectionError.new("the connection is closed") if @ended
@@ -370,11 +370,11 @@ module Ciphr::SSHC
       end
     end
 
-    private def session(reader : Reader) : Session
+    private def session(reader : Reader) : ChannelSession::Channel
       session(reader.uint32)
     end
 
-    private def session(id : UInt32) : Session
+    private def session(id : UInt32) : ChannelSession::Channel
       @mutex.synchronize { @sessions[id]? } || raise SSH::ProtocolError.new("unknown channel")
     end
 

@@ -28,6 +28,9 @@ Hosts can be in `~/.config/ssh/config.yml`, with the option names of `~/.ssh/con
 - Host: "*" # for all hosts
   User: someone
   ServerAliveInterval: 60
+- Host: fast
+  HostName: fast.example.com
+  HTTP3: yes # not of ~/.ssh/config: as with --http3
 ```
 
 `ciphr-sshc example` then connects to it, and `ciphr-sshc` alone shows the hosts to
@@ -51,6 +54,21 @@ The keys of servers are kept in `~/.ssh/known_hosts`, which is shared with `ssh`
 program asks before it adds one, and refuses a server whose key has changed.
 
 The exit status is that of the command, or 255 after an error.
+
+With `--http3`, the connection is over HTTP/3, to the UDP port of the same number of a
+ciphr-sshd with its `--http3`. Commands, shells, `put` and `get` work as before. If it
+fails, the program ends with the status 255: it does not connect over TCP instead.
+
+```sh
+bin/ciphr-sshc --http3 -p 2222 me@example.com
+```
+
+`HTTP3: yes` for a host in `~/.config/ssh/config.yml` does the same, and `--no-http3`
+connects to such a host over TCP.
+
+If the certificate of the server is not from an authority that this computer knows, the
+program asks about its key as about a host key, and keeps it in
+`~/.ssh/known_hosts_http3`.
 
 With a terminal, the editor [uim](https://github.com/minor-mn/uim) shares its last yank
 between this computer and servers, in `~/.local/state/uim/register`. Programs on the
@@ -135,6 +153,19 @@ sftp.children("backup")               # => ["notes.txt"]
 sftp.stat("backup/notes.txt").size    # => 120
 sftp.mkdir("backup/old")
 sftp.close
+```
+
+### HTTP/3
+
+`Ciphr::SSHC::HTTP3Client` is used like `Client`:
+
+```crystal
+client = Ciphr::SSHC::HTTP3Client.new("example.com", "me", [key], 443) do |certificate_key|
+  # Only for a certificate that is not from a known authority
+  known_hosts.check("example.com", 443, certificate_key).known?
+end
+client.run("uname -a", output: STDOUT)
+client.close
 ```
 
 ### Errors

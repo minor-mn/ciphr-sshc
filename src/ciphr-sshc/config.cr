@@ -24,13 +24,14 @@ module Ciphr::SSHC
     end
 
     # The options for a host. *ignored* are the names of unsupported ones.
+    # *http3* is not of `~/.ssh/config`: whether to connect over HTTP/3.
     record Host, name : String, hostname : String, port : Int32?, user : String?, identity_files : Array(String),
-      server_alive_interval : Int32?, server_alive_count : Int32?, shared_register : Bool?, ignored : Array(String)
+      server_alive_interval : Int32?, server_alive_count : Int32?, shared_register : Bool?, http3 : Bool, ignored : Array(String)
 
     # The options of an entry by their names in lower case.
     private record Entry, patterns : Array(String), options : Hash(String, Array(String))
 
-    private OPTIONS = {"hostname", "port", "user", "identityfile", "serveraliveinterval", "serveralivecountmax", "sharedregister"}
+    private OPTIONS = {"hostname", "port", "user", "identityfile", "serveraliveinterval", "serveralivecountmax", "sharedregister", "http3"}
 
     # Always so in this program
     private IMPLIED = {"identitiesonly"}
@@ -81,6 +82,7 @@ module Ciphr::SSHC
         server_alive_interval: number(options, name, "ServerAliveInterval", 0..86400),
         server_alive_count: number(options, name, "ServerAliveCountMax", 0..1000),
         shared_register: boolean(options, name, "SharedRegister"),
+        http3: boolean(options, name, "HTTP3") == true,
         ignored: options.keys.reject(&.in?(OPTIONS)).reject(&.in?(IMPLIED)))
     end
 
