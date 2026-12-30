@@ -13,6 +13,7 @@ private CONFIG = Ciphr::SSHC::Config.new(<<-YAML)
     ServerAliveInterval: 60
     ServerAliveCountMax: 5
     SharedRegister: no
+    HTTP3: yes
   - Host: [web1, web2]
     identityfile: [/keys/a, /keys/b]
     SharedRegister: yes
@@ -36,6 +37,8 @@ describe Ciphr::SSHC::Config do
     host.ignored.should eq ["forwardagent"]
     CONFIG.find("web1").shared_register.should be_true
     CONFIG.find("other").shared_register.should be_nil
+    host.http3.should be_true
+    CONFIG.find("web1").http3.should be_false
   end
 
   it "matches several names and patterns" do
@@ -69,5 +72,7 @@ describe Ciphr::SSHC::Config do
     end
     config = Ciphr::SSHC::Config.new("- Host: a\n  SharedRegister: maybe")
     expect_raises(Ciphr::SSHC::Config::Error, "invalid SharedRegister of a") { config.find("a") }
+    config = Ciphr::SSHC::Config.new("- Host: a\n  HTTP3: maybe")
+    expect_raises(Ciphr::SSHC::Config::Error, "invalid HTTP3 of a") { config.find("a") }
   end
 end

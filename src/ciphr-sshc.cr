@@ -1,6 +1,7 @@
 require "ciphr-ssh/known_hosts"
 require "ciphr-ssh/user_key"
 require "./ciphr-sshc/client"
+require "./ciphr-sshc/http3_client"
 
 # A library for SSH clients. See `Client`.
 module Ciphr::SSHC

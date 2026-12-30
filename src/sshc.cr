@@ -89,6 +89,8 @@ user = nil
 key_files = [] of String
 known_hosts_file = Ciphr::SSH::KnownHosts.default_path.to_s
 force_terminal = false
+http3 = false
+tcp = false
 arguments = [] of String
 
 begin
@@ -99,6 +101,8 @@ begin
     parser.on("-i FILE", "--identity FILE", "An Ed25519 private key, default: ~/.ssh/id_ed25519") { |value| key_files << value }
     parser.on("--known-hosts FILE", "Default: ~/.ssh/known_hosts") { |value| known_hosts_file = value }
     parser.on("-t", "Use a terminal for the command, too") { force_terminal = true }
+    parser.on("--http3", "Connect over HTTP/3, to the UDP port. There is no other way if that fails") { http3 = true }
+    parser.on("--no-http3", "Connect over TCP, also to a host with HTTP3 in config.yml") { tcp = true }
     parser.on("-h", "--help", "Show this help") { puts parser; exit }
     # What follows the host belongs to the command.
     parser.before_each { |argument| parser.stop unless argument.starts_with?('-') }
@@ -119,6 +123,7 @@ begin
   name, at, host_name = destination.rpartition('@')
   user = name unless at.empty?
   options = config.find(host_name)
+  http3 = (http3 || options.http3) && !tcp
 rescue ex : Ciphr::SSHC::Config::Error
   fail(ex.message)
 end
@@ -143,13 +148,16 @@ begin
     end
   end
 
-  known_hosts = Ciphr::SSH::KnownHosts.new(known_hosts_file)
-  client = Ciphr::SSHC::Client.new(host, user.not_nil!, keys, port, host_key_types: known_hosts.types(host, port)) do |key|
+  # Over HTTP/3, the key is that of a certificate that no authority vouches
+  # for. It is another one than the host key, so it has a file of its own.
+  known_hosts = Ciphr::SSH::KnownHosts.new(http3 ? "#{known_hosts_file}_http3" : known_hosts_file)
+  what = http3 ? "The certificate of the server #{host} is not trusted" : "The server #{host} is not known"
+  check = ->(key : Ciphr::SSH::PublicKey) do
     case known_hosts.check(host, port, key)
     in .known?
       true
     in .unknown?
-      answer = ask("The server #{host} is not known. Its key is #{key.type} #{key.fingerprint}\nConnect and remember the key (yes/no)? ")
+      answer = ask("#{what}. Its key is #{key.type} #{key.fingerprint}\nConnect and remember the key (yes/no)? ")
       accepted = answer.try(&.strip) == "yes"
       known_hosts.add(host, port, key) if accepted
       accepted
@@ -159,6 +167,11 @@ begin
       fail("the host key is revoked: #{key.type} #{key.fingerprint}")
     end
   end
+  client = if http3
+             Ciphr::SSHC::HTTP3Client.new(host, user.not_nil!, keys, port, &check)
+           else
+             Ciphr::SSHC::Client.new(host, user.not_nil!, keys, port, host_key_types: known_hosts.types(host, port), &check)
+           end
 
   if (interval = options.server_alive_interval) && interval > 0
     client.keep_alive(interval.seconds, options.server_alive_count || 3)
